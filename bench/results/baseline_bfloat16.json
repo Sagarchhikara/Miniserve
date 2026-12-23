@@ -1,0 +1,84 @@
+{
+  "system": "no_cache",
+  "created": "2026-12-23T11:04:02.505395+00:00",
+  "model": "Qwen/Qwen3-0.6B",
+  "dtype": "bfloat16",
+  "prompt_tokens": 24,
+  "peak_gpu_memory_bytes": 1218192896,
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 4050 Laptop GPU",
+    "driver": "620.85.02",
+    "plugged_in": true,
+    "python": "3.14.11",
+    "torch": "2.11.0+cu130",
+    "transformers": "5.27.1"
+  },
+  "runs": [
+    {
+      "output_tokens": 50,
+      "median_ttft_s": 0.012442614000065078,
+      "median_tokens_per_s": 83.11278054911564,
+      "samples": [
+        {
+          "ttft_s": 0.012552683999729197,
+          "total_s": 0.6316299119998803,
+          "tokens_per_s": 79.16027890713553
+        },
+        {
+          "ttft_s": 0.012442614000065078,
+          "total_s": 0.5960839010003838,
+          "tokens_per_s": 83.88080925535314
+        },
+        {
+          "ttft_s": 0.012059539000347286,
+          "total_s": 0.6015921940002045,
+          "tokens_per_s": 83.11278054911564
+        }
+      ]
+    },
+    {
+      "output_tokens": 200,
+      "median_ttft_s": 0.011064588999943226,
+      "median_tokens_per_s": 66.98268954464088,
+      "samples": [
+        {
+          "ttft_s": 0.012075589999767544,
+          "total_s": 3.030828661999749,
+          "tokens_per_s": 65.98855372709833
+        },
+        {
+          "ttft_s": 0.011064588999943226,
+          "total_s": 2.98584606500026,
+          "tokens_per_s": 66.98268954464088
+        },
+        {
+          "ttft_s": 0.01086630999998306,
+          "total_s": 2.975185165000312,
+          "tokens_per_s": 67.22270679242885
+        }
+      ]
+    },
+    {
+      "output_tokens": 500,
+      "median_ttft_s": 0.010823894999703043,
+      "median_tokens_per_s": 44.71792238018308,
+      "samples": [
+        {
+          "ttft_s": 0.010820768000030512,
+          "total_s": 11.181199246000233,
+          "tokens_per_s": 44.71792238018308
+        },
+        {
+          "ttft_s": 0.01158493399998406,
+          "total_s": 11.17203805500003,
+          "tokens_per_s": 44.75459155603446
+        },
+        {
+          "ttft_s": 0.010823894999703043,
+          "total_s": 11.269770696999785,
+          "tokens_per_s": 44.366475010277625
+        }
+      ]
+    }
+  ]
+}

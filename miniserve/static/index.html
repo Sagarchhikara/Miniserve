@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiniServe</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #0F1512; --surface: #18211C; --text: #E8EFEA; --muted: #93A39A;
+  --queued: #7FB4F0; --prefill: #F2B84B; --decode: #5FD38D; --error: #F2766D;
+  --mono: ui-monospace, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+main { max-width: 1200px; margin: 0 auto; padding: 24px 16px; display: grid; gap: 16px; }
+h1 { font-size: 24px; margin: 0; }
+header { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 32px; }
+header h1 { margin-right: auto; }
+.stat { display: flex; flex-direction: column-reverse; }
+.stat span { color: var(--muted); font-size: 14px; }
+.stat b { font: 600 24px/1.2 var(--mono); }
+.stat.main b { font-size: 48px; color: var(--decode); }
+form, .lane, dialog { background: var(--surface); border-radius: 8px; }
+form { padding: 16px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+form label { flex: 1 0 100%; color: var(--muted); font-size: 14px; }
+#prompt { flex: 1 1 320px; min-width: 0; }
+input[type=text], button {
+  font: inherit; min-height: 40px; padding: 8px 16px; border-radius: 8px;
+  border: 1px solid #5b6b61; background: var(--bg); color: var(--text);
+}
+button { cursor: pointer; }
+button:hover { border-color: var(--text); }
+button.go { background: var(--decode); border-color: var(--decode); color: var(--bg); font-weight: 600; }
+:focus-visible { outline: 2px solid var(--queued); outline-offset: 2px; }
+.modes { display: flex; }
+.modes button:first-child { border-radius: 8px 0 0 8px; }
+.modes button:last-child { border-radius: 0 8px 8px 0; margin-left: -1px; }
+.modes [aria-pressed=true] { background: var(--text); color: var(--bg); }
+#notice { margin: 0; min-height: 24px; color: var(--muted); }
+#notice.bad { color: var(--error); }
+#queue { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: 24px; color: var(--muted); font-size: 14px; }
+#queue i { width: 16px; height: 16px; border-radius: 4px; background: var(--queued); }
+#lanes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.lane {
+  --state: var(--muted); border: 0; border-left: 4px solid var(--state); padding: 8px 16px; text-align: left;
+  display: grid; grid-template-columns: 24px 80px minmax(0, 1fr) auto; gap: 8px; align-items: center; min-height: 48px;
+}
+.lane .slot, .lane .line, .lane .count { font: 14px/1.5 var(--mono); }
+.lane .slot, .lane .count { color: var(--muted); }
+.lane .state { color: var(--state); font-size: 14px; }
+.lane .line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lane[data-state=prefill] { --state: var(--prefill); }
+.lane[data-state=decode] { --state: var(--decode); }
+.lane[data-state=error], .lane[data-state=cancelled] { --state: var(--error); }
+.lane[data-state=stop] .line, .lane[data-state=length] .line { color: var(--muted); }
+.lane.new { animation: flash .6s ease-out; }
+@keyframes flash { from { background: #3a4a40; } }
+dialog { color: var(--text); border: 1px solid #5b6b61; width: min(720px, calc(100vw - 32px)); padding: 24px; }
+dialog::backdrop { background: #000a; }
+dialog h2 { font-size: 20px; margin: 0 0 8px; }
+dialog p { margin: 0 0 16px; color: var(--muted); font: 14px/1.5 var(--mono); }
+dialog pre { font: 14px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow: auto; margin: 0 0 16px; }
+@media (max-width: 699px) {
+  #lanes { grid-template-columns: minmax(0, 1fr); }
+  .stat.main { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) { .lane.new { animation: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>MiniServe</h1>
+    <div class="stat main"><span>tokens per second</span><b id="tps">0</b></div>
+    <div class="stat"><span>p95 time to first token</span><b id="ttft">–</b></div>
+    <div class="stat"><span>waiting</span><b id="waiting">0</b></div>
+  </header>
+
+  <form id="form">
+    <label for="prompt">Prompt</label>
+    <input type="text" id="prompt" value="Explain how a hash table works, with one example." required>
+    <button class="go">Send</button>
+    <button type="button" id="many">Send 16 at once</button>
+    <div class="modes" role="group" aria-label="Scheduling">
+      <button type="button" id="one" aria-pressed="false">One at a time</button>
+      <button type="button" id="continuous" aria-pressed="true">Continuous</button>
+    </div>
+  </form>
+
+  <p id="notice" role="status">Connecting…</p>
+  <div id="queue"></div>
+  <section id="lanes" aria-label="Slots"></section>
+</main>
+
+<dialog id="detail" aria-labelledby="detail-title">
+  <h2 id="detail-title"></h2>
+  <p id="detail-numbers"></p>
+  <pre id="detail-text"></pre>
+  <form method="dialog" style="padding:0"><button>Close</button></form>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+const WORDS = {idle: 'Idle', prefill: 'Prefill', decode: 'Decode', stop: 'Done', length: 'Done', cancelled: 'Cancelled', error: 'Error'};
+const EMPTY = 'No requests yet. Send one, or send 16 at once.';
+const DOWN = 'MiniServe is not responding. Check the terminal where it is running.';
+let lanes = [], latest = [], open = null, source, failure = '';
+
+function notice(text, bad = false) {
+  if ($('notice').textContent !== text) $('notice').textContent = text;
+  $('notice').className = bad ? 'bad' : '';
+}
+
+function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+
+function buildLanes(count) {
+  $('lanes').replaceChildren(...Array.from({length: count}, (_, i) => {
+    const lane = document.createElement('button');
+    lane.type = 'button';
+    lane.className = 'lane';
+    for (const name of ['slot', 'state', 'line', 'count']) {
+      const part = document.createElement('span');
+      part.className = name;
+      lane.append(part);
+    }
+    lane.children[0].textContent = i + 1;
+    lane.onclick = () => {
+      if (!latest[i].id) return;
+      open = latest[i];
+      drawDetail();
+      $('detail').showModal();
+    };
+    return lane;
+  }));
+  lanes = [...$('lanes').children];
+}
+
+function drawDetail() {
+  setText($('detail-title'), `Slot ${open.slot + 1}: ${WORDS[open.state]}`);
+  const ttft = open.ttft_s == null ? '–' : `${Math.round(open.ttft_s * 1000)} ms`;
+  const speed = open.tokens_per_s == null ? '–' : open.tokens_per_s.toFixed(1);
+  setText($('detail-numbers'), `${open.id} · first token ${ttft} · ${speed} tokens/s · ${open.tokens} tokens`);
+  setText($('detail-text'), open.text || 'No text yet.');
+}
+
+function draw({slots, queue, continuous, metrics}) {
+  if (lanes.length !== slots.length) buildLanes(slots.length);
+  slots.forEach((s, i) => {
+    const lane = lanes[i], [, state, line, count] = lane.children;
+    if (s.id && s.id !== latest[i]?.id) {
+      lane.classList.remove('new');
+      void lane.offsetWidth;  // restart the flash
+      lane.classList.add('new');
+    }
+    lane.dataset.state = s.state;
+    setText(state, WORDS[s.state]);
+    setText(line, (s.text || '').trimEnd().split('\n').pop().slice(-Math.floor(line.clientWidth / 8.5)));  // keep the newest text in view
+    setText(count, s.id ? `${s.tokens} tok` : '');
+  });
+  latest = slots;
+  if (open && slots[open.slot].id === open.id) { open = slots[open.slot]; drawDetail(); }
+
+  setText($('tps'), String(Math.round(metrics.tokens_per_s)));
+  setText($('ttft'), metrics.ttft_p95_s == null ? '–' : `${Math.round(metrics.ttft_p95_s * 1000)} ms`);
+  setText($('waiting'), String(queue.length));
+  if ($('queue').childElementCount !== queue.length + 1) {
+    const label = document.createElement('span');
+    label.textContent = queue.length ? `Queued: ${queue.length}` : 'Queue is empty';
+    $('queue').replaceChildren(label, ...queue.map(() => document.createElement('i')));
+  } else if (queue.length) setText($('queue').firstChild, `Queued: ${queue.length}`);
+  $('one').setAttribute('aria-pressed', !continuous);
+  $('continuous').setAttribute('aria-pressed', continuous);
+  notice(failure || (slots.some(s => s.id) || queue.length ? '' : EMPTY), !!failure);
+}
+
+function connect() {
+  source = new EventSource('/events');
+  source.onmessage = event => draw(JSON.parse(event.data));
+  source.onerror = () => {
+    source.close();
+    notice(DOWN, true);
+    setTimeout(connect, 2000);
+  };
+}
+
+async function post(url, data) {
+  failure = '';
+  try {
+    const response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)});
+    if (!response.ok) failure = (await response.json()).error.message;
+  } catch { /* the event stream reports a server that is down */ }
+}
+
+const send = count => post('/demo', {prompt: $('prompt').value, count});
+
+$('form').onsubmit = event => { event.preventDefault(); send(1); };
+$('many').onclick = () => { if ($('form').reportValidity()) send(16); };
+$('one').onclick = () => post('/mode', {continuous: false});
+$('continuous').onclick = () => post('/mode', {continuous: true});
+$('detail').onclose = () => { open = null; };
+connect();
+</script>
+</body>
+</html>
