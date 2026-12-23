@@ -23,8 +23,8 @@ The KV cache and the continuous batching scheduler are written from scratch in t
 
 | At 16 users | MiniServe | Compared with |
 |---|---|---|
-| Output tokens per second | **732** | 489 with fixed batches, 78 one at a time |
-| p95 time to first token | **0.41 s** | 3.21 s with fixed batches, 27.69 s one at a time |
+| Output tokens per second | **732** | 491 with fixed batches, 79 one at a time |
+| p95 time to first token | **0.42 s** | 3.21 s with fixed batches, 27.39 s one at a time |
 | Peak GPU memory | **2.9 GiB** | 3.8 GiB for Hugging Face |
 
 Hugging Face's engine is still faster on throughput (851 tokens per second). See [Results](#-results).
@@ -67,19 +67,19 @@ Open <http://127.0.0.1:8000> and press **Send 16 at once**.
 
 | Tokens per second | 1 user | 4 users | 8 users | 16 users |
 |---|---|---|---|---|
-| MiniServe (continuous) | 78 | 293 | 501 | 732 |
-| Hugging Face | 111 | 340 | 568 | 851 |
-| Fixed batches | 78 | 213 | 342 | 489 |
-| Own cache, one at a time | 78 | 78 | 78 | 78 |
+| MiniServe (continuous) | 79 | 292 | 500 | 732 |
+| Hugging Face | 111 | 340 | 569 | 851 |
+| Fixed batches | 79 | 213 | 345 | 491 |
+| Own cache, one at a time | 79 | 79 | 79 | 79 |
 | No cache, one at a time | 45 | 45 | 45 | 45 |
 
 | p95 TTFT (seconds) | 1 user | 4 users | 8 users | 16 users |
 |---|---|---|---|---|
-| MiniServe (continuous) | 0.04 | 0.05 | 0.11 | 0.41 |
+| MiniServe (continuous) | 0.04 | 0.05 | 0.11 | 0.42 |
 | Hugging Face | 0.06 | 0.09 | 0.18 | 0.39 |
-| Fixed batches | 0.04 | 2.04 | 2.42 | 3.21 |
-| Own cache, one at a time | 0.04 | 7.54 | 15.50 | 27.69 |
-| No cache, one at a time | 0.03 | 14.41 | 29.07 | 50.26 |
+| Fixed batches | 0.04 | 2.06 | 2.40 | 3.21 |
+| Own cache, one at a time | 0.04 | 7.41 | 15.25 | 27.39 |
+| No cache, one at a time | 0.03 | 14.37 | 29.01 | 50.15 |
 
 Median of 3 runs, 100 prompts (30 for one-at-a-time and one-user runs), bfloat16. NVIDIA GeForce RTX 4050 Laptop GPU, driver 620.85.02, Python 3.14.11, PyTorch 2.11.0+cu130, transformers 5.27.1, plugged in. Peak GPU memory: MiniServe 2.9 GiB, Hugging Face 3.8 GiB.
 
@@ -87,9 +87,9 @@ The cache alone, for one request with a short prompt:
 
 | Output tokens | No cache | Own cache |
 |---|---|---|
-| 50 | 83 tok/s | 78 tok/s |
-| 200 | 67 tok/s | 77 tok/s |
-| 500 | 45 tok/s | 78 tok/s |
+| 50 | 90 tok/s | 82 tok/s |
+| 200 | 68 tok/s | 83 tok/s |
+| 500 | 45 tok/s | 83 tok/s |
 
 Prefix caching at 16 users, when every prompt starts with the same 512 tokens:
 
@@ -102,13 +102,13 @@ Prefix caching at 16 users, when every prompt starts with the same 512 tokens:
 
 **What this shows, at 16 users**
 
-- Continuous batching beats fixed batches: 732 against 489 tokens per second (1.5×), and a p95 time to first token of 0.41 s against 3.21 s.
-- It gives 16× the throughput of the same cache serving one request at a time (732 against 78).
+- Continuous batching beats fixed batches: 732 against 491 tokens per second (1.5×), and a p95 time to first token of 0.42 s against 3.21 s.
+- It gives 9× the throughput of the same cache serving one request at a time (732 against 79).
 
 **Where Hugging Face is faster**
 
-- Throughput is higher at every user count: 851 against 732 tokens per second at 16 users (16% more), and 111 against 78 with one user (42% more).
-- At 16 users its p95 time to first token is slightly lower (0.39 s against 0.41 s). At 4 users MiniServe's is lower (0.05 s against 0.09 s).
+- Throughput is higher at every user count: 851 against 732 tokens per second at 16 users (16% more), and 111 against 79 with one user (41% more).
+- At 16 users its p95 time to first token is slightly lower (0.39 s against 0.42 s). At 4 users MiniServe's is lower (0.05 s against 0.09 s).
 - Its log shows it switches to Flash Attention 3, while MiniServe uses PyTorch's SDPA. How much of the gap that explains has not been measured.
 - It used more GPU memory in this run (see above).
 
