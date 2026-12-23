@@ -128,3 +128,32 @@ def test_slot_fills_to_exactly_1024():
     cache.reset(3)
     run(cache, slice(0, 4), 1, 9, commit=[0])  # junk for slot 3 must stay in bounds
     assert cache.lengths == [1, 0, 0, 0]
+
+
+def test_free_slot_keeps_its_prompt_through_decode_passes():
+    cache = make()
+    fill(cache, 0, 5, 1)
+    fill(cache, 1, MAX_LEN - 1, 2)  # the longest prompt a request can have
+    cache.reset(1)
+    for _ in range(3):
+        positions, mask = cache.begin(slice(0, 2), 1, idle=[1])
+        k = torch.full((2, HEADS, 1, DIM), 99.0)
+        for layer in range(LAYERS):
+            cache.update(k, -k, layer)
+        cache.commit(0, 1)
+    assert positions.tolist() == [[7], [MAX_LEN - 1]] and mask.shape[-1] == 8
+    assert (cache.keys[:, 1, :, :-1] == 2).all() and (cache.values[:, 1, :, :-1] == -2).all()
+
+
+def test_copy_prefix():
+    cache = make()
+    fill(cache, 0, 6, 1)
+    fill(cache, 2, 9, 2)
+    cache.reset(2)
+    cache.copy_prefix(0, 2, 4)
+    assert cache.lengths == [6, 0, 4, 0]
+    assert cache.keys[0, 2, 0, :9, 0].tolist() == [1] * 4 + [2] * 5
+    assert cache.values[1, 2, 1, :9, 2].tolist() == [-1] * 4 + [-2] * 5
+    cache.reset(0)
+    cache.copy_prefix(0, 0, 3)  # a slot can reuse its own old prompt
+    assert cache.lengths[0] == 3 and (cache.keys[:, 0, :, :6] == 1).all()

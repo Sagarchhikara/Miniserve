@@ -21,11 +21,15 @@ class SlotCache:
         self.values = torch.zeros(shape, dtype=dtype, device=device)
         self.lengths = [0] * slots
 
-    def begin(self, rows: slice, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def begin(self, rows: slice, n: int, idle=()) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare a pass that feeds n tokens to each slot in rows (B slots).
 
+        Slots listed in idle get a junk token. It goes to the last position, which no prompt
+        reaches, so the old prompt in the slot stays usable by copy_prefix().
+
         Returns:
-            position_ids: int64 [B, n]. Each row continues from its own length.
+            position_ids: int64 [B, n]. Each row continues from its own length;
+                idle rows use the last position.
             mask: bool [B, 1, n, view]. True where a token may look: the row's
                 stored tokens, plus the new ones up to and including itself.
                 view = longest length among these rows + n.
@@ -39,7 +43,8 @@ class SlotCache:
         if view > max_len:  # an out-of-range write on the GPU would break the whole process
             raise ValueError(f"slot needs {view} tokens but holds {max_len}")
         device = self.keys.device
-        starts = torch.tensor(lengths, device=device)[:, None]         # [B, 1]
+        starts = [max_len - 1 if slot in idle else length for slot, length in enumerate(lengths, rows.start)]
+        starts = torch.tensor(starts, device=device)[:, None]          # [B, 1]
         positions = starts + torch.arange(n, device=device)            # [B, n]
         mask = torch.arange(view, device=device) <= positions[..., None]  # [B, n, view]
         self._rows, self._view, self._positions = rows, view, positions
@@ -66,5 +71,12 @@ class SlotCache:
         self.lengths[slot] += n
 
     def reset(self, slot: int) -> None:
-        """Free the slot by setting its length to 0. Old data may stay; the mask hides it."""
+        """Free the slot by setting its length to 0. Old data stays; the mask hides it."""
         self.lengths[slot] = 0
+
+    def copy_prefix(self, source: int, target: int, n: int) -> None:
+        """Start the target slot with the first n tokens stored in source, which may be the same slot."""
+        if source != target:
+            self.keys[:, target, :, :n] = self.keys[:, source, :, :n]
+            self.values[:, target, :, :n] = self.values[:, source, :, :n]
+        self.lengths[target] = n

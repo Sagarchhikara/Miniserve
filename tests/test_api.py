@@ -186,6 +186,12 @@ def test_metrics_events_mode_and_page(client):
     assert "MiniServe" in client.get("/").text
 
 
+def test_metrics_count_reused_prompt_tokens(client):
+    for _ in range(2):
+        client.post("/v1/chat/completions", json=body("x" * 100, max_tokens=2))
+    assert client.get("/metrics").json()["prefix_tokens_reused"] == 99
+
+
 def test_demo_fills_16_slots_at_once(client, engine):
     engine.queue_limit = 16
     assert len(client.post("/demo", json={"prompt": "hi", "count": 16}).json()["ids"]) == 16

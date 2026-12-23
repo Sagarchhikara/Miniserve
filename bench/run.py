@@ -4,6 +4,7 @@ Closed loop: each user sends a request, waits for the whole reply, then sends th
 Runs in process, without HTTP. Each system gets its own process, so none inherits GPU memory.
 """
 import argparse
+import functools
 import json
 import statistics
 import subprocess
@@ -14,7 +15,7 @@ from datetime import datetime, timezone
 import torch
 
 from bench.baseline import MODEL, RESULTS, environment, generate_no_cache
-from bench.workload import make_workload
+from bench.workload import make_shared_workload, make_workload
 from miniserve.engine import Engine
 from miniserve.metrics import percentile
 from miniserve.model import load_model
@@ -91,7 +92,7 @@ def run_no_cache(model, workload, short):
 
 
 def run_own_cache(model, workload, short):
-    engine = Engine(model, slots=1)
+    engine = Engine(model, slots=1, prefix_cache=False)  # repeats reuse the prompts, which would skip prefill
 
     def once():
         served, _ = drive(engine, short, 1)
@@ -102,31 +103,31 @@ def run_own_cache(model, workload, short):
     return once
 
 
-def run_batched(scheduler):
+def run_batched(scheduler, prefix_cache=False, users=USERS):
     def setup(model, workload, short):
-        engine = Engine(model, slots=SLOTS, scheduler=scheduler(SLOTS))
+        engine = Engine(model, slots=SLOTS, scheduler=scheduler(SLOTS), prefix_cache=prefix_cache)
 
         def once():
             results = {}
-            for users in USERS:
-                done, seconds = drive(engine, workload, users)
-                results[users] = summary([r.ttft for r in done], sum(n for _, n in workload), seconds)
+            for u in users:
+                done, seconds = drive(engine, workload, u)
+                results[u] = summary([r.ttft for r in done], sum(n for _, n in workload), seconds)
             return results
 
-        drive(engine, workload[:SLOTS], SLOTS)
+        drive(engine, workload[-SLOTS:], SLOTS)  # the last ones, so the first prompts are not already cached
         return once
 
     return setup
 
 
-def run_hugging_face(model, workload, short):
+def run_hugging_face(model, workload, short, sharing=False, users=(*USERS, 1)):
     """The engine behind generate_batch(), fed request by request so it sees the same closed loop."""
     from transformers import ContinuousBatchingConfig, GenerationConfig
 
     generation = GenerationConfig(do_sample=False, eos_token_id=-1, max_new_tokens=256)
-    # Sharing is off because repeats reuse the prompts, which would skip prefill.
+    # Sharing is off in the main benchmark because repeats reuse the prompts, which would skip prefill.
     # Same cache size as MiniServe. The default, 90% of free memory, runs out on a 6 GB card.
-    batching = ContinuousBatchingConfig(allow_block_sharing=False, page_size=256, num_blocks=SLOTS * 1024 // 256)
+    batching = ContinuousBatchingConfig(allow_block_sharing=sharing, page_size=256, num_blocks=SLOTS * 1024 // 256)
 
     def closed_loop(manager, items, users):
         todo, sent, ttfts, tokens = iter(items), {}, [], 0
@@ -158,7 +159,7 @@ def run_hugging_face(model, workload, short):
             generation_config=generation, continuous_batching_config=batching, timeout=5
         ) as manager:
             closed_loop(manager, workload[:SLOTS], SLOTS)
-            return {u: closed_loop(manager, workload, u) for u in USERS} | {1: closed_loop(manager, short, 1)}
+            return {u: closed_loop(manager, short if u == 1 else workload, u) for u in users}
 
     return once
 
@@ -170,13 +171,19 @@ SYSTEMS = {
     "miniserve": run_batched(Scheduler),
     "hugging_face": run_hugging_face,
 }
+SHARED_PREFIX_SYSTEMS = {
+    "prefix_off": run_batched(Scheduler, users=[SLOTS]),
+    "prefix_on": run_batched(Scheduler, prefix_cache=True, users=[SLOTS]),
+    "prefix_hugging_face": functools.partial(run_hugging_face, sharing=True, users=[SLOTS]),
+}
+ALL_SYSTEMS = SYSTEMS | SHARED_PREFIX_SYSTEMS
 
 
 def run_system(name: str, args) -> None:
-    workload = make_workload(args.prompts)
+    workload = (make_shared_workload if name in SHARED_PREFIX_SYSTEMS else make_workload)(args.prompts)
     short = workload[: args.serial_prompts]
     model = load_model(MODEL, torch.bfloat16)
-    once = SYSTEMS[name](model, workload, short)
+    once = ALL_SYSTEMS[name](model, workload, short)
     repeats = [once() for _ in range(args.repeats)]
     medians = {
         users: {key: statistics.median(r[users][key] for r in repeats) for key in repeats[0][users]}
@@ -196,7 +203,7 @@ def run_system(name: str, args) -> None:
     }, indent=2) + "\n")
     for users, m in medians.items():
         spread = [round(r[users]["tokens_per_s"]) for r in repeats]
-        print(f"{name:14} {users:2} users  {m['tokens_per_s']:6.0f} tok/s {spread}  "
+        print(f"{name:19} {users:2} users  {m['tokens_per_s']:6.0f} tok/s {spread}  "
               f"p95 TTFT {m['ttft_p95_s']:7.2f} s  ({m['seconds']:.0f} s)", flush=True)
 
 
@@ -205,13 +212,13 @@ def main():
     parser.add_argument("--prompts", type=int, default=200)
     parser.add_argument("--serial-prompts", type=int, default=30, help="prompts for one-at-a-time runs, which are slow")
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--system", choices=SYSTEMS, help="run only this one, and draw nothing")
+    parser.add_argument("--system", choices=ALL_SYSTEMS, help="run only this one, and draw nothing")
     args = parser.parse_args()
     if args.system:
         return run_system(args.system, args)
     options = [f"--prompts={args.prompts}", f"--serial-prompts={args.serial_prompts}", f"--repeats={args.repeats}"]
     commands = [["bench.baseline"], ["bench.baseline", "--cached"],
-                *(["bench.run", f"--system={name}", *options] for name in SYSTEMS), ["bench.plot"]]
+                *(["bench.run", f"--system={name}", *options] for name in ALL_SYSTEMS), ["bench.plot"]]
     for command in commands:
         subprocess.run([sys.executable, "-m", *command], check=True)
 

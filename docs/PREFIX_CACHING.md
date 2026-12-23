@@ -1,6 +1,6 @@
-# Plan: prefix caching (not built yet)
+# Prefix caching
 
-Status: future work. DESIGN.md lists prefix caching as out of v1, so add it there before writing code.
+Status: built. This is the plan it was built from; [DESIGN.md](DESIGN.md) has the rules and the README has the results.
 
 ## Idea
 

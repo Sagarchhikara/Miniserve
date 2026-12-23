@@ -1,10 +1,12 @@
-"""Token-for-token checks in float32. A tiny random Qwen3 runs on CPU; one test uses the real model."""
+"""Token-for-token checks in float32. A tiny random Qwen3 runs on CPU; the GPU tests use the real model."""
 import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from bench.baseline import MODEL, generate_cached, generate_no_cache
+from miniserve.engine import Engine
 from miniserve.model import forward, load_model, make_cache
+from miniserve.scheduler import Request
 
 
 def tiny_model():
@@ -83,3 +85,18 @@ def test_batch_matches_each_alone_real_model():
     model = load_model(MODEL, torch.float32)
     prompts = [[9707], list(range(2000, 2017)), list(range(1000, 1300))]
     assert batched(model, prompts, 50) == [generate_no_cache(model, p, 50)[0] for p in prompts]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs the GPU")
+def test_prefix_reuse_matches_baseline_real_model():
+    model = load_model(MODEL, torch.float32)
+    engine = Engine(model, slots=4)
+    shared = list(range(1000, 1300))
+    requests = [Request(shared + list(range(start, start + 20)), 50, ignore_eos=True) for start in (2000, 3000, 4000)]
+    for request in requests:
+        engine.submit(request)
+    while engine.scheduler.has_work():
+        engine.step()
+    assert engine.metrics.prefix_tokens_reused == 600
+    for request in requests:
+        assert request.tokens == generate_no_cache(model, request.prompt, 50)[0]

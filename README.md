@@ -34,6 +34,7 @@ Hugging Face's engine is still faster on throughput (851 tokens per second). See
 - **Slot KV cache**: one preallocated block of GPU memory, with per-request lengths, position IDs and masks
 - **Continuous batching**: requests join and leave the running batch at every step
 - **Chunked prefill**: long prompts are read 256 tokens at a time, so running replies keep flowing
+- **Prefix caching**: a prompt that starts like an earlier one, such as with the same system prompt, skips that part of prefill
 - **OpenAI-style API** with token streaming over server-sent events
 - **Sampling**: greedy, temperature and top-p, with a per-request seed
 - **Cancellation**: closing the connection frees the slot
@@ -57,7 +58,7 @@ python3 -m venv .venv
 Open <http://127.0.0.1:8000> and press **Send 16 at once**.
 
 > [!WARNING]
-> The server listens only on your own machine. It has no login, and the demo page shows every user's text, so don't expose it to a network as it is.
+> The server listens only on your own machine. It has no login, and the demo page shows every user's text, so don't expose it to a network as it is. Prefix caching also makes a reply start sooner when someone recently sent the same opening text, which can reveal that they did.
 
 ## 📊 Results
 
@@ -89,6 +90,14 @@ The cache alone, for one request with a short prompt:
 | 50 | 83 tok/s | 78 tok/s |
 | 200 | 67 tok/s | 77 tok/s |
 | 500 | 45 tok/s | 78 tok/s |
+
+Prefix caching at 16 users, when every prompt starts with the same 512 tokens:
+
+| System | Tokens per second | p50 TTFT | p95 TTFT |
+|---|---|---|---|
+| MiniServe, prefix caching on | 655 | 0.018 s | 0.324 s |
+| MiniServe, prefix caching off | 527 | 0.104 s | 1.093 s |
+| Hugging Face, block sharing on | 707 | 0.079 s | 0.242 s |
 <!-- bench:end -->
 
 **What this shows, at 16 users**
@@ -102,6 +111,8 @@ The cache alone, for one request with a short prompt:
 - At 16 users its p95 time to first token is slightly lower (0.39 s against 0.41 s). At 4 users MiniServe's is lower (0.05 s against 0.09 s).
 - Its log shows it switches to Flash Attention 3, while MiniServe uses PyTorch's SDPA. How much of the gap that explains has not been measured.
 - It used more GPU memory in this run (see above).
+
+**Prefix caching.** With a shared 512-token opening at 16 users, turning it on cuts p95 time to first token from 1.09 s to 0.32 s and raises throughput from 527 to 655 tokens per second. Hugging Face with block sharing on is faster still. Prompts that share nothing gain nothing, so the main tables run with it off.
 
 **How it was measured.** Each user sends a request, waits for the full reply, then sends the next. Prompts are 16 to 384 random tokens and replies are 32 to 256 tokens, with stop tokens ignored so every system does the same work. Everything runs in process, without HTTP.
 
@@ -134,7 +145,7 @@ flowchart LR
 ### One engine step
 
 1. Drop cancelled requests and free their slots.
-2. If nothing is in prefill and a slot is free, admit the oldest waiting request into the lowest free slot.
+2. If nothing is in prefill and a slot is free, admit the oldest waiting request into the lowest free slot, and copy any prefix another slot already holds.
 3. Read up to 256 tokens of that request's prompt.
 4. Run one decode pass that adds a token to every running reply.
 5. Sample, stream the text out, and free the slots of finished requests.
@@ -145,8 +156,9 @@ Keys and values have shape `[layers, slots, kv_heads, max_len, head_dim]`, which
 
 - Each row continues from its own length, not from the longest row's.
 - A mask lets each row see only what it has really written.
-- Writes happen in place and reads are views, so the cache is never copied.
+- Writes happen in place and reads are views, so a forward pass never copies the cache.
 - Freeing a slot only sets its length to 0. Old data stays, hidden by the mask.
+- A new prompt that shares at least 32 leading tokens with one still held in a slot copies them from there, and only the rest is prefilled.
 
 ### GPU memory
 
@@ -214,6 +226,7 @@ The request and response follow the shape of OpenAI's chat endpoint. Only the fi
 | `MINISERVE_PREFILL_CHUNK` | 256 |
 | `MINISERVE_QUEUE_LIMIT` | 64 |
 | `MINISERVE_DTYPE` | `bfloat16` |
+| `MINISERVE_PREFIX_CACHE` | `on` (or `off`) |
 
 If you run out of GPU memory, lower `MINISERVE_SLOTS` first.
 
@@ -223,13 +236,13 @@ If you run out of GPU memory, lower `MINISERVE_SLOTS` first.
 .venv/bin/python -m pytest
 ```
 
-53 tests. Most use a tiny random model on the CPU; those needing the GPU are skipped without one.
+63 tests. Most use a tiny random model on the CPU; those needing the GPU are skipped without one.
 
 | Area | What is checked |
 |---|---|
-| Cache | Positions, masks, junk writes, reset, a slot filled to exactly 1,024 tokens |
+| Cache | Positions, masks, junk writes, reset, a slot filled to exactly 1,024 tokens, prefix copies |
 | Equivalence | Cached and batched output match one-at-a-time output token for token in float32, also with the real model |
-| Scheduler | 40 mixed requests through 4 slots, first come first served, no starvation, cancellation, failures |
+| Scheduler | 40 mixed requests through 4 slots, first come first served, no starvation, cancellation, failures, prefix reuse from finished, running and overwritten slots |
 | API | 400 and 429 cases, stream format, disconnects, emoji and Hindi text |
 
 In bfloat16, small rounding differences between batch shapes can flip a near-tied token, so exact matching is tested in float32.
@@ -262,14 +275,13 @@ miniserve/
   static/        demo page
 bench/           baseline, workload, runner, plots, results/
 tests/           cache, equivalence, scheduler, API
-docs/            design doc and future plans
+docs/            design doc and prefix caching notes
 ```
 
 ## 🔭 Roadmap
 
 Not built yet:
 
-- [Prefix caching](docs/PREFIX_CACHING.md): reuse the cache for prompts that start the same way
 - Paged cache, to stop short requests wasting a whole slot
 - Quantization and speculative decoding
 

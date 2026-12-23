@@ -20,6 +20,7 @@ class Metrics:
         self.steps = 0
         self.occupancy_sum = 0.0
         self.peak_gpu_memory_bytes = 0
+        self.prefix_tokens_reused = 0
 
     def token(self, request) -> None:
         times = request.token_times
@@ -44,4 +45,5 @@ class Metrics:
             "tokens_per_s": sum(t > now - self.WINDOW_S for t in list(self.recent)) / self.WINDOW_S,
             "occupancy": self.occupancy_sum / self.steps if self.steps else 0.0,
             "peak_gpu_memory_bytes": self.peak_gpu_memory_bytes,
+            "prefix_tokens_reused": self.prefix_tokens_reused,
         }

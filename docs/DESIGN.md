@@ -105,7 +105,8 @@ HTTP code never touches the GPU. It puts requests in a queue and reads tokens ba
 ### Scope
 
 - **In v1:** one model, one GPU, 16 slots, streaming, greedy and temperature/top-p sampling, cancellation, metrics, benchmarks, a demo page.
-- **Out of v1:** paged cache, prefix caching, quantization, speculative decoding, several GPUs, login, a database.
+- **Added after v1:** prefix caching.
+- **Out of v1:** paged cache, quantization, speculative decoding, several GPUs, login, a database.
 
 ### Request lifecycle
 
@@ -121,10 +122,11 @@ The cache is allocated once at startup: keys and values each have shape `[layers
 ```python
 class SlotCache:
     lengths: list[int]                        # tokens stored per slot
-    def begin(self, rows: slice, n: int): ... # -> position_ids [B, n], mask [B, 1, n, view]
+    def begin(self, rows: slice, n: int, idle=()): ... # -> position_ids [B, n], mask [B, 1, n, view]
     def update(self, k, v, layer_idx, *args, **kwargs): ...  # called by each layer
     def commit(self, slot: int, n: int): ...  # advance a slot after the forward pass
     def reset(self, slot: int): ...           # on finish or cancel
+    def copy_prefix(self, source: int, target: int, n: int): ...  # start a slot from another's first n tokens
 ```
 
 These rules must always hold:
@@ -132,7 +134,8 @@ These rules must always hold:
 - Position IDs are per row. Row *i* continues from `lengths[i]`, not from the longest row.
 - The mask is `True` only for positions a row has really written, up to and including the current token.
 - `update` writes in place and returns views, cut to the longest length among the rows in the slice being run (half-prefilled rows included), plus `n`. It never copies the whole cache.
-- An idle or half-prefilled row may write one junk token past its length during a decode step. The mask hides it and the next real write replaces it.
+- A half-prefilled row may write one junk token past its length during a decode step. The mask hides it and the next real write replaces it.
+- An idle row writes its junk token at the last position (`max_len - 1`). A prompt never reaches that far, so the prompt data left in a free slot stays intact for prefix caching.
 - `reset` sets the length to 0 at once. A full slot left idle would make that junk write go out of bounds.
 
 Pass the mask to the model as `{"full_attention": mask}`, so transformers does not build its own.
@@ -150,6 +153,15 @@ Each engine step does this, in order:
 One chunk per step is what stops a long prompt from freezing everyone else. Using the lowest free slot keeps the decode batch small.
 
 A request is accepted only if `prompt_tokens + max_tokens <= 1024`. Its whole slot is reserved up front, so a running request can never run out of cache, and v1 needs no eviction.
+
+### Prefix caching
+
+A new request whose prompt starts like one a slot already holds copies that part instead of computing it.
+
+- A slot's prompt data stays usable after its request finishes, until a new request is admitted into the slot.
+- On admission, the slot with the longest common prefix is the source. It may be running, free, or the slot being filled.
+- At most `len(prompt) - 1` tokens are reused, because the last one must run to give the first output token. Matches under 32 tokens are ignored.
+- `MINISERVE_PREFIX_CACHE=off` turns it off.
 
 ### GPU memory
 
@@ -236,7 +248,7 @@ One emoji or Hindi letter can span several tokens. Hold back text until it decod
 - **Inter-token latency:** gap between tokens of one request (p50 and p95).
 - **Throughput:** output tokens per second across all requests.
 - **Occupancy:** decoding slots divided by total slots, averaged over steps.
-- **Also:** queue length, active requests, peak GPU memory.
+- **Also:** queue length, active requests, peak GPU memory, prompt tokens reused by prefix caching.
 
 ### Config
 
@@ -250,6 +262,7 @@ All settings live in `config.py` and can be overridden by environment variables.
 | `MINISERVE_PREFILL_CHUNK` | 256 |
 | `MINISERVE_QUEUE_LIMIT` | 64 |
 | `MINISERVE_DTYPE` | `bfloat16` |
+| `MINISERVE_PREFIX_CACHE` | `on` |
 
 ### Demo page
 

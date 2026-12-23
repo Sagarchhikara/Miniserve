@@ -204,3 +204,65 @@ def test_seeded_request_ignores_its_neighbours(model):
     engine.submit(shared)
     drain(engine)
     assert alone.tokens == shared.tokens
+
+
+def serve(engine, *requests):
+    """Run these to the end, check each against the baseline, and return the prompt tokens reused."""
+    before = engine.metrics.prefix_tokens_reused
+    for r in requests:
+        engine.submit(r)
+    drain(engine)
+    for r in requests:
+        assert r.tokens == generate_no_cache(engine.model, r.prompt, r.max_tokens)[0]
+    return engine.metrics.prefix_tokens_reused - before
+
+
+def with_prefix(prompt, n, seed):
+    return Request(prompt[:n] + request(20, 1, prompt_seed=seed).prompt, 10, ignore_eos=True)
+
+
+def test_prefix_reuse_after_the_source_finished(model):
+    engine = make_engine(model)
+    # slot 0 frees early, then sits idle under the decode passes of slot 1
+    source, longer = request(300, 3), request(50, 30, prompt_seed=9000)
+    assert serve(engine, source, longer) == 0, "nothing in common"
+    assert serve(engine, with_prefix(source.prompt, 280, 5000)) == 280
+
+
+def test_whole_prompt_match_still_runs_the_last_token(model):
+    engine = make_engine(model)
+    assert serve(engine, request(300, 10)) == 0
+    assert serve(engine, request(300, 10)) == 299
+
+
+def test_short_match_is_ignored(model):
+    engine = make_engine(model)
+    prompt = request(300, 10)
+    serve(engine, prompt)
+    assert serve(engine, with_prefix(prompt.prompt, 31, 5000)) == 0
+
+
+def test_prefix_reuse_while_the_source_is_running(model):
+    engine = make_engine(model)
+    source = request(300, 40)
+    sharers = [with_prefix(source.prompt, 200, seed) for seed in (5000, 6000)]
+    assert serve(engine, source, *sharers) == 400
+
+
+def test_overwritten_or_unfinished_prompts_are_not_reused(model):
+    engine = make_engine(model, slots=1, prefill_chunk=64)
+    old = request(300, 5)
+    serve(engine, old)
+    unfinished = request(200, 5, prompt_seed=5000)
+    engine.submit(unfinished)
+    engine.step()  # one chunk of 64 replaces the start of the old prompt
+    unfinished.cancelled = True
+    engine.step()
+    again = request(200, 5, prompt_seed=5000)
+    assert serve(engine, again) == 64, "only the chunk that was written"
+    assert serve(engine, request(300, 5)) == 0, "the old prompt is gone"
+
+
+def test_prefix_cache_off(model):
+    engine = make_engine(model, prefix_cache=False)
+    assert serve(engine, request(300, 5), request(300, 5)) == 0

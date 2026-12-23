@@ -20,6 +20,12 @@ SYSTEMS = {
     "no_cache": ("No cache, one at a time", "#ee7fac", "v"),
 }
 
+SHARED_PREFIX_SYSTEMS = {
+    "prefix_on": "MiniServe, prefix caching on",
+    "prefix_off": "MiniServe, prefix caching off",
+    "prefix_hugging_face": "Hugging Face, block sharing on",
+}
+
 
 def load(name: str) -> dict:
     return json.loads((RESULTS / f"{name}.json").read_text())
@@ -66,6 +72,8 @@ def main():
     run = files["miniserve"]
     env = run["environment"]
     plain, cached = load("baseline_bfloat16"), load("cached_bfloat16")
+    shared = {name: load(f"bench_{name}") for name in SHARED_PREFIX_SYSTEMS}
+    on_battery = not all(f["environment"]["plugged_in"] for f in shared.values())
     lines = [
         "![Throughput and p95 time to first token against users](bench/results/benchmark.png)", "",
         *table("Tokens per second", results, "tokens_per_s", ".0f"),
@@ -78,7 +86,12 @@ def main():
         "The cache alone, for one request with a short prompt:", "",
         "| Output tokens | No cache | Own cache |", "|---|---|---|",
         *(f"| {a['output_tokens']} | {a['median_tokens_per_s']:.0f} tok/s | {b['median_tokens_per_s']:.0f} tok/s |"
-          for a, b in zip(plain["runs"], cached["runs"])),
+          for a, b in zip(plain["runs"], cached["runs"])), "",
+        "Prefix caching at 16 users, when every prompt starts with the same 512 tokens"
+        + (" (run on battery, so compare these only with each other):" if on_battery else ":"), "",
+        "| System | Tokens per second | p50 TTFT | p95 TTFT |", "|---|---|---|---|",
+        *(f"| {label} | {m['tokens_per_s']:.0f} | {m['ttft_p50_s']:.3f} s | {m['ttft_p95_s']:.3f} s |"
+          for label, m in ((label, shared[name]["median"]["16"]) for name, label in SHARED_PREFIX_SYSTEMS.items())),
     ]
     before, rest = README.read_text().split(START)
     README.write_text("\n".join([before + START, *lines, END]) + rest.split(END)[1])

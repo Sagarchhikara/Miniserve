@@ -13,6 +13,8 @@ from miniserve.scheduler import Request, Scheduler
 
 log = logging.getLogger("miniserve")
 
+MIN_PREFIX = 32  # shorter matches are not worth a copy
+
 
 class QueueFull(Exception):
     pass
@@ -20,15 +22,16 @@ class QueueFull(Exception):
 
 class Engine:
     def __init__(self, model, tokenizer=None, slots=16, max_len=1024, prefill_chunk=256, queue_limit=64,
-                 scheduler: Scheduler | None = None):
+                 scheduler: Scheduler | None = None, prefix_cache=True):
         self.model = model
         self.tokenizer = tokenizer
         self.max_len = max_len
         self.prefill_chunk = prefill_chunk
         self.queue_limit = queue_limit
+        self.prefix_cache = prefix_cache
         self.cache = make_cache(model, slots, max_len)
         self.scheduler = scheduler or Scheduler(slots)
-        self.last: list[Request | None] = [None] * slots  # newest request each slot has held
+        self.last: list[Request | None] = [None] * slots  # newest request each slot has held; its prompt data is still there
         self.metrics = Metrics()
         eos = model.generation_config.eos_token_id
         self.eos = set(eos if isinstance(eos, list) else [eos])
@@ -72,10 +75,15 @@ class Engine:
                 self._finish(request, "cancelled")
             admitted = self.scheduler.admit()
         if admitted:
+            source, reused = self._longest_prefix(admitted.prompt)  # before the slot changes hands
             self.last[admitted.slot] = admitted
             if self.tokenizer:
                 admitted.detok = Detokenizer(self.tokenizer)
         try:
+            if admitted and reused:
+                self.cache.copy_prefix(source, admitted.slot, reused)
+                admitted.prefilled = reused
+                self.metrics.prefix_tokens_reused += reused
             self._prefill()
             self._decode()
         except Exception:
@@ -84,6 +92,19 @@ class Engine:
                 self._finish(request, "error")
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+    def _longest_prefix(self, prompt: list[int]) -> tuple[int, int]:
+        """The slot whose cached prompt shares the most leading tokens with this one, and how many."""
+        best = 0, 0
+        if self.prefix_cache:
+            for slot, held in enumerate(self.last):
+                if held:
+                    # the last prompt token must run, to give the first output token
+                    pairs = list(zip(prompt[:-1], held.prompt[: held.prefilled]))
+                    n = next((i for i, (a, b) in enumerate(pairs) if a != b), len(pairs))
+                    if n >= MIN_PREFIX and n > best[1]:
+                        best = slot, n
+        return best
 
     def _prefill(self) -> None:
         request = self.scheduler.prefilling()
@@ -107,7 +128,8 @@ class Engine:
         ids = [[0] for _ in range(requests[-1].slot + 1)]
         for request in requests:
             ids[request.slot] = [request.tokens[-1]]
-        logits = forward(self.model, self.cache, slice(0, len(ids)), torch.tensor(ids, device=self.model.device))
+        idle = [slot for slot in range(len(ids)) if self.scheduler.slots[slot] is None]
+        logits = forward(self.model, self.cache, slice(0, len(ids)), torch.tensor(ids, device=self.model.device), idle)
         for request in requests:
             self.cache.commit(request.slot, 1)
         self._sample(logits[[r.slot for r in requests]], requests)

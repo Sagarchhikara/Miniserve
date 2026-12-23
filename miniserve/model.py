@@ -17,12 +17,12 @@ def make_cache(model, slots: int, max_len: int) -> SlotCache:
 
 
 @torch.inference_mode()
-def forward(model, cache: SlotCache, rows: slice, input_ids: torch.Tensor) -> torch.Tensor:
+def forward(model, cache: SlotCache, rows: slice, input_ids: torch.Tensor, idle=()) -> torch.Tensor:
     """Feed input_ids [B, n] to the slots in rows; return last-token logits [B, vocab].
 
-    The caller commits the slots whose tokens were real.
+    The caller commits the slots whose tokens were real, and lists the slots nobody is using in idle.
     """
-    position_ids, mask = cache.begin(rows, input_ids.shape[1])
+    position_ids, mask = cache.begin(rows, input_ids.shape[1], idle)
     return model(
         input_ids=input_ids,
         position_ids=position_ids,

@@ -198,6 +198,7 @@ def main():
     engine = Engine(
         load_model(config.MODEL, getattr(torch, config.DTYPE)), AutoTokenizer.from_pretrained(config.MODEL),
         config.SLOTS, config.MAX_LEN, config.PREFILL_CHUNK, config.QUEUE_LIMIT,
+        prefix_cache=config.PREFIX_CACHE,
     )
     engine.start()
     # Local only: there is no login, and /events shows every user's text

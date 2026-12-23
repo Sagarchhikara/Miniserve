@@ -1,0 +1,51 @@
+{
+  "system": "prefix_off",
+  "created": "2026-12-23T16:51:08.551953+00:00",
+  "model": "Qwen/Qwen3-0.6B",
+  "dtype": "bfloat16",
+  "prompts": 100,
+  "serial_prompts": 30,
+  "peak_gpu_memory_bytes": 3089410048,
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 4050 Laptop GPU",
+    "driver": "620.85.02",
+    "plugged_in": true,
+    "python": "3.14.11",
+    "torch": "2.11.0+cu130",
+    "transformers": "5.27.1"
+  },
+  "median": {
+    "16": {
+      "tokens_per_s": 526.5889145226027,
+      "ttft_p50_s": 0.10357041399947775,
+      "ttft_p95_s": 1.0928835690001506,
+      "seconds": 27.372395434999817
+    }
+  },
+  "repeats": [
+    {
+      "16": {
+        "tokens_per_s": 526.5935165702514,
+        "ttft_p50_s": 0.10361047199967288,
+        "ttft_p95_s": 1.092290578999382,
+        "seconds": 27.37215621999985
+      }
+    },
+    {
+      "16": {
+        "tokens_per_s": 526.5889145226027,
+        "ttft_p50_s": 0.10348044700003811,
+        "ttft_p95_s": 1.0928835690001506,
+        "seconds": 27.372395434999817
+      }
+    },
+    {
+      "16": {
+        "tokens_per_s": 526.3713523976597,
+        "ttft_p50_s": 0.10357041399947775,
+        "ttft_p95_s": 1.0946466249997684,
+        "seconds": 27.38370911399943
+      }
+    }
+  ]
+}
