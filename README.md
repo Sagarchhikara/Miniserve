@@ -1,32 +1,65 @@
+<div align="center">
+
 # MiniServe
 
-A small LLM inference server that streams Qwen3-0.6B to 16 users at once from one laptop GPU. The KV cache and the continuous batching scheduler are written from scratch in this repo; transformers supplies only the model and tokenizer.
+**A small LLM inference server that streams Qwen3-0.6B to 16 users at once from one laptop GPU**
+
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-2.11-EE4C2C?logo=pytorch&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-SSE%20streaming-009688?logo=fastapi&logoColor=white)
+![GPU](https://img.shields.io/badge/GPU-RTX%204050%206GB-76B900?logo=nvidia&logoColor=white)
+
+[Results](#-results) · [Quick start](#-quick-start) · [How it works](#-how-it-works) · [API](#-api) · [Testing](#-testing) · [Roadmap](#-roadmap)
+
+![Demo page with 16 requests streaming at once](docs/demo.png)
+
+</div>
+
+## 📌 Overview
 
 A simple server makes user 10 wait for the nine before them. MiniServe runs every active request in one batch and gives a free slot to the next request as soon as one finishes.
 
-## Run it
+The KV cache and the continuous batching scheduler are written from scratch in this repo. `transformers` supplies only the model and tokenizer; `generate()` is never called inside the server.
+
+| At 16 users | MiniServe | Compared with |
+|---|---|---|
+| Output tokens per second | **732** | 489 with fixed batches, 78 one at a time |
+| p95 time to first token | **0.41 s** | 3.21 s with fixed batches, 27.69 s one at a time |
+| Peak GPU memory | **2.9 GiB** | 3.8 GiB for Hugging Face |
+
+Hugging Face's engine is still faster on throughput (851 tokens per second). See [Results](#-results).
+
+## ✨ Features
+
+- **Slot KV cache**: one preallocated block of GPU memory, with per-request lengths, position IDs and masks
+- **Continuous batching**: requests join and leave the running batch at every step
+- **Chunked prefill**: long prompts are read 256 tokens at a time, so running replies keep flowing
+- **OpenAI-style API** with token streaming over server-sent events
+- **Sampling**: greedy, temperature and top-p, with a per-request seed
+- **Cancellation**: closing the connection frees the slot
+- **Safe streaming**: emoji and Hindi characters are never sent half-finished
+- **Live demo page** with 16 lanes, a queue and a one-at-a-time / continuous switch
+- **Metrics**: time to first token, inter-token latency, throughput, occupancy and GPU memory
+- **Reproducible benchmarks** against four other ways of serving the same workload
+
+## 🚀 Quick start
 
 You need Linux, Python 3.11 or newer, and an NVIDIA GPU with 6 GB of memory. The first start downloads the model, about 1.5 GB.
 
 ```bash
+git clone https://github.com/Sagarchhikara/Miniserve.git
+cd Miniserve
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m miniserve.server
 ```
 
-Open <http://127.0.0.1:8000> and press **Send 16 at once**, or use the API:
+Open <http://127.0.0.1:8000> and press **Send 16 at once**.
 
-```bash
-curl -N http://127.0.0.1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"messages": [{"role": "user", "content": "Write a haiku about rain."}], "stream": true}'
-```
+> [!WARNING]
+> The server listens only on your own machine. It has no login, and the demo page shows every user's text, so don't expose it to a network as it is.
 
-The API follows the shape of OpenAI's chat endpoint, so clients that let you change the base URL can use `http://127.0.0.1:8000/v1`.
-
-The server listens only on your own machine. It has no login, and the demo page shows every user's text, so don't expose it to a network as it is.
-
-## Results
+## 📊 Results
 
 <!-- bench:start (written by bench/plot.py) -->
 ![Throughput and p95 time to first token against users](bench/results/benchmark.png)
@@ -83,23 +116,163 @@ Recreate every number and the graph with one command, which rewrites this sectio
 .venv/bin/python -m bench.run --prompts 100
 ```
 
-## How it works
+## ⚙️ How it works
 
-- **`cache.py`**: one block of GPU memory, 16 slots of 1,024 tokens. Each row has its own length, position IDs and mask, so requests of different lengths share a forward pass.
-- **`scheduler.py`**: first come, first served, into the lowest free slot.
-- **`engine.py`**: the only thread that touches the GPU. Each step reads at most 256 tokens of one new prompt, then adds one token to every running reply, so a long prompt never freezes the others.
-- **`server.py`**: FastAPI. It queues requests and streams text back, and cancels a request when its client disconnects.
+```mermaid
+flowchart LR
+    C["Clients<br/>demo page, curl"] <-->|HTTP + SSE| A["FastAPI server"]
+    A -->|bounded queue| S
+    subgraph E["Engine thread: the only code that touches the GPU"]
+        S["Scheduler"] --> M["Model forward pass"]
+        M <--> K["Slot cache<br/>16 × 1,024 tokens"]
+        M --> P["Sampler"]
+        P -->|every step| S
+    end
+    P -->|tokens| A
+```
 
-The full design, limits and trade-offs are in [docs/DESIGN.md](docs/DESIGN.md).
+### One engine step
 
-## Tests
+1. Drop cancelled requests and free their slots.
+2. If nothing is in prefill and a slot is free, admit the oldest waiting request into the lowest free slot.
+3. Read up to 256 tokens of that request's prompt.
+4. Run one decode pass that adds a token to every running reply.
+5. Sample, stream the text out, and free the slots of finished requests.
+
+### The KV cache
+
+Keys and values have shape `[layers, slots, kv_heads, max_len, head_dim]`, which is `[28, 16, 8, 1024, 128]` for this model.
+
+- Each row continues from its own length, not from the longest row's.
+- A mask lets each row see only what it has really written.
+- Writes happen in place and reads are views, so the cache is never copied.
+- Freeing a slot only sets its length to 0. Old data stays, hidden by the mask.
+
+### GPU memory
+
+| Item | Size |
+|---|---|
+| Model weights (bfloat16) | about 1.1 GiB |
+| KV cache: 16 slots × 1,024 tokens × 112 KiB | 1.75 GiB |
+
+### Design decisions
+
+| Decision | Chosen | Instead of | Why |
+|---|---|---|---|
+| Cache layout | Fixed slots | Paged blocks | Much simpler, at the cost of wasted memory on short requests |
+| Long prompts | 256-token chunks | All at once | Running users keep getting tokens |
+| Full cache | Reserve the slot up front | Evict and recompute | No request is ever paused halfway |
+| Concurrency | One engine thread | Async model calls | A forward pass would block the event loop |
+| Model code | `transformers` model, own cache | Rewrite the model | The project is about serving |
+
+## 🔌 API
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/chat/completions` | Generate a reply, streamed or as JSON |
+| `GET /health` | 200 if the engine is alive, otherwise 503 |
+| `GET /metrics` | Live numbers |
+| `GET /events` | Slot states for the demo page |
+| `POST /demo` | Queue 1 to 16 copies of a prompt |
+| `POST /mode` | Switch between one at a time and continuous |
+| `GET /` | Demo page |
+
+```bash
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Write a haiku about rain."}], "stream": true}'
+```
+
+The request and response follow the shape of OpenAI's chat endpoint. Only the fields below are supported.
+
+| Field | Default | Limits |
+|---|---|---|
+| `messages` | required | Roles: system, user, assistant |
+| `max_tokens` | 256 | 1 to 1,023 |
+| `temperature` | 0.7 | 0 to 2; 0 means greedy |
+| `top_p` | 0.9 | above 0, up to 1 |
+| `seed` | none | Makes sampling repeatable |
+| `stream` | false | |
+
+### When things go wrong
+
+| Situation | Response |
+|---|---|
+| Invalid field, or prompt + `max_tokens` over 1,024 | 400 with the reason |
+| 64 requests already waiting | 429 with `Retry-After` |
+| Client disconnects | Request cancelled, slot freed |
+| Forward pass fails or runs out of memory | Running requests end with `error`; the server keeps going |
+| Engine thread dies | `/health` returns 503 |
+
+## 🔧 Settings
+
+| Environment variable | Default |
+|---|---|
+| `MINISERVE_MODEL` | `Qwen/Qwen3-0.6B` |
+| `MINISERVE_SLOTS` | 16 |
+| `MINISERVE_MAX_LEN` | 1024 |
+| `MINISERVE_PREFILL_CHUNK` | 256 |
+| `MINISERVE_QUEUE_LIMIT` | 64 |
+| `MINISERVE_DTYPE` | `bfloat16` |
+
+If you run out of GPU memory, lower `MINISERVE_SLOTS` first.
+
+## 🧪 Testing
 
 ```bash
 .venv/bin/python -m pytest
 ```
 
-Batched output is checked token for token against one-at-a-time output in float32. Most tests use a tiny random model on the CPU; two use the real model and are skipped without a GPU.
+53 tests. Most use a tiny random model on the CPU; those needing the GPU are skipped without one.
 
-## Settings
+| Area | What is checked |
+|---|---|
+| Cache | Positions, masks, junk writes, reset, a slot filled to exactly 1,024 tokens |
+| Equivalence | Cached and batched output match one-at-a-time output token for token in float32, also with the real model |
+| Scheduler | 40 mixed requests through 4 slots, first come first served, no starvation, cancellation, failures |
+| API | 400 and 429 cases, stream format, disconnects, emoji and Hindi text |
 
-Set these as environment variables: `MINISERVE_MODEL`, `MINISERVE_SLOTS` (16), `MINISERVE_MAX_LEN` (1024), `MINISERVE_PREFILL_CHUNK` (256), `MINISERVE_QUEUE_LIMIT` (64), `MINISERVE_DTYPE` (`bfloat16`). If you run out of GPU memory, lower `MINISERVE_SLOTS` first.
+In bfloat16, small rounding differences between batch shapes can flip a near-tied token, so exact matching is tested in float32.
+
+## 🗺️ What was built
+
+| # | Milestone | Outcome |
+|---|---|---|
+| 1 | Baseline | Generation with no cache, as the starting point |
+| 2 | KV cache | Speed no longer drops as replies get longer |
+| 3 | Batched decode | Requests of different lengths share one pass |
+| 4 | Continuous batching | New requests join while others are generating |
+| 5 | API and streaming | FastAPI server, sampling, cancellation |
+| 6 | Benchmarks | Five systems compared, graph generated by script |
+| 7 | Demo and docs | Live demo page and this README |
+
+## 📁 Project layout
+
+```text
+miniserve/
+  cache.py       slot KV cache
+  scheduler.py   which request runs where
+  engine.py      engine thread: prefill, decode, sampling, finishing
+  model.py       loads the model and runs one pass through the cache
+  server.py      HTTP API
+  sampling.py    greedy, temperature, top-p
+  detok.py       tokens to text without broken characters
+  metrics.py     live numbers
+  config.py      settings
+  static/        demo page
+bench/           baseline, workload, runner, plots, results/
+tests/           cache, equivalence, scheduler, API
+docs/            design doc and future plans
+```
+
+## 🔭 Roadmap
+
+Not built yet:
+
+- [Prefix caching](docs/PREFIX_CACHING.md): reuse the cache for prompts that start the same way
+- Paged cache, to stop short requests wasting a whole slot
+- Quantization and speculative decoding
+
+Also out of scope for this version: several GPUs, login and a database.
+
+Full design: [docs/DESIGN.md](docs/DESIGN.md)
